@@ -31,9 +31,12 @@ if os.getenv("READARR_URL") is not None:
 else:
     READARR_URL = None
 STALLED_TIMEOUT = int(os.getenv("STALLED_TIMEOUT", 3600))
+STALLED_NOT_STARTED_TIMEOUT = int(os.getenv("STALLED_NOT_STARTED_TIMEOUT", 300))
+STALLED_STARTED_TIMEOUT = int(os.getenv("STALLED_STARTED_TIMEOUT", 86400))
+STALLED_IGNORE_PROGRESS_THRESHOLD = float(os.getenv("STALLED_IGNORE_PROGRESS_THRESHOLD", 50.0))
 STALLED_ACTION = os.getenv("STALLED_ACTION", "BLOCKLIST_AND_SEARCH").upper()
 VERBOSE = os.getenv("VERBOSE", "false").lower() == "true"
-RUN_INTERVAL = int(os.getenv("RUN_INTERVAL", 300))  # Default to 300 seconds
+RUN_INTERVAL = int(os.getenv("RUN_INTERVAL", 60))  # Default to 60 seconds (1 minute)
 COUNT_DOWNLOADING_METADATA_AS_STALLED = os.getenv("COUNT_DOWNLOADING_METADATA_AS_STALLED", "false").lower() == "true"
 
 DB_FILE = "stalled_downloads.db"
@@ -174,12 +177,13 @@ def detect_stuck_metadata_downloads(base_url, api_key, service_name, api_version
                 elapsed_time = (datetime.now(timezone.utc) - first_detected).total_seconds()
 
                 logging.debug(f"Download ID {download_id} first detected: {first_detected}, elapsed: {elapsed_time} seconds.")
-                if elapsed_time > STALLED_TIMEOUT:
-                    logging.info(f"Handling stuck metadata download ID {download_id} in {service_name} (elapsed time: {elapsed_time} seconds).")
+                timeout = STALLED_NOT_STARTED_TIMEOUT
+                if elapsed_time > timeout:
+                    logging.info(f"Handling stuck metadata download ID {download_id} in {service_name} (elapsed time: {elapsed_time} seconds, timeout: {timeout} seconds).")
                     perform_action(base_url, headers, download_id, movie_id, service_name, api_version, episode_ids)
                     remove_stalled_download_from_db(download_id, service_name)
                 else:
-                    logging.info(f"Metadata download ID {download_id} in {service_name} is within timeout period ({elapsed_time} seconds).")
+                    logging.info(f"Metadata download ID {download_id} in {service_name} is within timeout period ({elapsed_time} seconds, timeout: {timeout} seconds).")
             else:
                 # Add this metadata download to the database with the current timestamp
                 add_stalled_download_to_db(download_id, datetime.now(timezone.utc), service_name)
@@ -303,17 +307,40 @@ def handle_stalled_downloads(base_url, api_key, service_name, api_version):
             movie_id = item.get("movieId") if service_name == "Radarr" else None
             episode_ids = [item["episodeId"]] if service_name == "Sonarr" and "episodeId" in item else None
 
+            # Calculate progress percentage
+            size = item.get("size", 0)
+            size_left = item.get("sizeleft", 0)
+            progress = (1.0 - (size_left / size)) * 100.0 if size > 0 else 0.0
+
+            if progress >= STALLED_IGNORE_PROGRESS_THRESHOLD:
+                logging.info(f"Download ID {download_id} in {service_name} progress is {progress:.1f}%, which is >= ignore threshold ({STALLED_IGNORE_PROGRESS_THRESHOLD}%), skipping skip-action.")
+                if download_id in stalled_downloads:
+                    remove_stalled_download_from_db(download_id, service_name)
+                continue
+
             if download_id in stalled_downloads:
                 first_detected = stalled_downloads[download_id]
                 elapsed_time = (datetime.now(timezone.utc) - first_detected).total_seconds()
 
                 logging.debug(f"Download ID {download_id} first detected: {first_detected}, elapsed: {elapsed_time} seconds.")
-                if elapsed_time > STALLED_TIMEOUT:
-                    logging.info(f"Handling stalled Download ID {download_id} in {service_name} (elapsed time: {elapsed_time} seconds).")
+                
+                # Since progress is less than STALLED_IGNORE_PROGRESS_THRESHOLD,
+                # let's determine if it has started (>0%) or not (0%).
+                has_started = progress > 0.0
+                
+                if has_started:
+                    timeout = STALLED_STARTED_TIMEOUT
+                    state_desc = "started and then stalled"
+                else:
+                    timeout = STALLED_NOT_STARTED_TIMEOUT
+                    state_desc = "not started from the beginning"
+
+                if elapsed_time > timeout:
+                    logging.info(f"Handling stalled Download ID {download_id} in {service_name} ({state_desc}, elapsed time: {elapsed_time} seconds, timeout: {timeout} seconds).")
                     perform_action(base_url, headers, download_id, movie_id, service_name, api_version, episode_ids)
                     remove_stalled_download_from_db(download_id, service_name)
                 else:
-                    logging.info(f"Download ID {download_id} in {service_name} is stalled but within timeout period ({elapsed_time} seconds).")
+                    logging.info(f"Download ID {download_id} in {service_name} is stalled ({state_desc}) but within timeout period ({elapsed_time} seconds, timeout: {timeout} seconds).")
             else:
                 add_stalled_download_to_db(download_id, datetime.now(timezone.utc), service_name)
                 logging.info(f"Adding stalled download ID {download_id} in {service_name} to the database.")
